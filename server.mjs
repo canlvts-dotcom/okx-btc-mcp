@@ -11,6 +11,8 @@
 //  4. 服务端硬性限额（无法绕过）：
 //     单笔买入 <= MAX_BUY_USDT（默认 100 USDT）
 //     单笔卖出 <= MAX_SELL_BTC（默认 0.005 BTC）
+//  5. Render 免费版重启会清空 data/auto-trade.json；AUTO_TRADE_CONFIG
+//     环境变量（JSON 字符串）会在启动时自动恢复盯盘策略，已触发过的策略不会重复恢复。
 // ============================================================================
 
 import crypto from "node:crypto";
@@ -23,10 +25,10 @@ import { z } from "zod";
 
 // ---------------- 配置 ----------------
 const PORT = Number(process.env.PORT || 3000);
-const MCP_BEARER_TOKEN = process.env.MCP_BEARER_TOKEN || "";
-const OKX_API_KEY = process.env.OKX_API_KEY || "";
-const OKX_API_SECRET = process.env.OKX_API_SECRET || "";
-const OKX_API_PASSPHRASE = process.env.OKX_API_PASSPHRASE || "";
+const MCP_BEARER_TOKEN = (process.env.MCP_BEARER_TOKEN || "").trim();
+const OKX_API_KEY = (process.env.OKX_API_KEY || "").trim();
+const OKX_API_SECRET = (process.env.OKX_API_SECRET || "").trim();
+const OKX_API_PASSPHRASE = (process.env.OKX_API_PASSPHRASE || "").trim();
 const SIMULATED = String(process.env.OKX_SIMULATED_TRADING ?? "true").toLowerCase() !== "false";
 const MAX_BUY_USDT = Number(process.env.MAX_BUY_USDT || 100);
 const MAX_SELL_BTC = Number(process.env.MAX_SELL_BTC || 0.005);
@@ -191,6 +193,86 @@ function saveState() {
 }
 loadState();
 
+// ---------------- 自动盯盘：启动时从环境变量恢复 ----------------
+// Render 免费版重启会清空 data/auto-trade.json，导致盯盘策略丢失。
+// AUTO_TRADE_CONFIG（JSON 字符串）是重启后自动恢复的兜底配置：
+// 启动时如果没有保存的状态，就按它恢复并开启。已触发过的策略不会重复恢复：
+// 恢复前会查最近已成交订单，如果已有同方向订单在触发价成交过，说明策略已执行过，跳过恢复。
+// （成交记录查不到时按恢复处理，宁可多买一次低价，也不错过抄底机会；单笔限额仍会兜底。）
+async function restoreAutoTradeFromEnv() {
+  if (autoTrade.config) return; // 已有保存的状态（包括已触发过的），尊重它，不覆盖
+  const raw = (process.env.AUTO_TRADE_CONFIG || "").trim();
+  if (!raw) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    console.error("[auto-trade] AUTO_TRADE_CONFIG 不是合法 JSON，已忽略。");
+    return;
+  }
+  const cfg = {
+    triggerType: parsed.triggerType,
+    triggerPrice: Number(parsed.triggerPrice),
+    side: parsed.side,
+    usdtAmount: parsed.usdtAmount !== undefined ? Number(parsed.usdtAmount) : undefined,
+    btcAmount: parsed.btcAmount !== undefined ? Number(parsed.btcAmount) : undefined,
+    once: parsed.once !== undefined ? !!parsed.once : true,
+    takeProfitPrice: parsed.takeProfitPrice !== undefined ? Number(parsed.takeProfitPrice) : undefined,
+    stopLossPrice: parsed.stopLossPrice !== undefined ? Number(parsed.stopLossPrice) : undefined,
+  };
+  const bad = (v) => v === undefined || !Number.isFinite(v) || v <= 0;
+  if (
+    !["break_below", "break_above"].includes(cfg.triggerType) ||
+    bad(cfg.triggerPrice) ||
+    !["buy", "sell"].includes(cfg.side)
+  ) {
+    console.error("[auto-trade] AUTO_TRADE_CONFIG 缺少 triggerType / triggerPrice / side，已忽略。");
+    return;
+  }
+  try {
+    if (cfg.side === "buy") {
+      if (bad(cfg.usdtAmount)) throw new Error("买入策略需要提供 usdtAmount。");
+      enforceBuyLimit(cfg.usdtAmount);
+    } else {
+      if (bad(cfg.btcAmount)) throw new Error("卖出策略需要提供 btcAmount。");
+      enforceSellLimit(cfg.btcAmount);
+    }
+    if (cfg.takeProfitPrice !== undefined && bad(cfg.takeProfitPrice)) {
+      throw new Error("止盈价无效。");
+    }
+    if (cfg.stopLossPrice !== undefined && bad(cfg.stopLossPrice)) {
+      throw new Error("止损价无效。");
+    }
+  } catch (e) {
+    console.error("[auto-trade] AUTO_TRADE_CONFIG 校验失败，已忽略：", e.message);
+    return;
+  }
+  // 防重复触发：查最近已成交订单
+  try {
+    const orders = await okxRequest(
+      "GET",
+      `/api/v5/trade/orders-history?instId=${INST_ID}&state=filled&limit=100`
+    );
+    const alreadyFilled = (orders || []).some((o) => {
+      if (o.side !== cfg.side) return false;
+      const avg = Number(o.avgPx);
+      if (!Number.isFinite(avg) || avg <= 0) return false;
+      return cfg.triggerType === "break_below" ? avg <= cfg.triggerPrice : avg >= cfg.triggerPrice;
+    });
+    if (alreadyFilled) {
+      console.log("[auto-trade] 检测到已有成交订单达到触发价，策略已触发过，不从环境变量恢复。");
+      return;
+    }
+  } catch (e) {
+    console.error("[auto-trade] 恢复前检查成交记录失败，仍按环境变量恢复：", e.message);
+  }
+  autoTrade.config = cfg;
+  autoTrade.enabled = true;
+  saveState();
+  console.log("[auto-trade] 已从环境变量 AUTO_TRADE_CONFIG 恢复盯盘策略。");
+}
+await restoreAutoTradeFromEnv();
+
 let polling = false;
 async function pollOnce() {
   if (polling) return;
@@ -261,7 +343,7 @@ setInterval(pollOnce, POLL_SECONDS * 1000);
 
 // ---------------- MCP Server ----------------
 function createMcpServer() {
-  const server = new McpServer({ name: "okx-btc-trader", version: "1.0.0" });
+  const server = new McpServer({ name: "okx-btc-trader", version: "1.1.0" });
 
   const safe = (fn) => async (args) => {
     try {
